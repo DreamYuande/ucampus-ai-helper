@@ -1,5 +1,12 @@
 # 更新日志
 
+## v2.5.0
+
+- 答题默认关闭模型思考模式：DeepSeek 官方及常见兼容服务按各自参数下发 `thinking: disabled` / `reasoning_effort: none` / `enable_thinking: false`，不再消耗推理 token。
+- API 设置新增「关闭思考模式」开关；服务商不认这些扩展参数时，自动退回纯 Chat Completions 请求再试一次。
+- 请求增加 `temperature: 0` 与按题型限定的 `max_tokens`，默认模型改为 `deepseek-flash`。
+- 答案先显示再做二次取题校验，状态栏显示本次耗时和是否含思考 token。
+
 ## v2.4.3
 
 - API 设置新增「DeepSeek 官方 / 自定义 API」选择；新安装默认使用官方地址，旧配置按原地址恢复。

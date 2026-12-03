@@ -2,7 +2,7 @@
 // @name         U校园 AI 答题助手（半自动 · 优化版）
 // @name:zh-CN   U校园 AI 答题助手
 // @namespace    https://tampermonkey.net/
-// @version      2.4.3
+// @version      2.5.0
 // @description  U校园网页答题助手，支持自定义 OpenAI 兼容 API、模型选择和手动或自动填入；答案由用户核对并提交。
 // @author       DreamYuande
 // @copyright    2026 DreamYuande
@@ -33,7 +33,8 @@
      * =================================================================== */
     const CFG = {
         defaultBase: 'https://api.deepseek.com',
-        defaultModel: 'deepseek-chat',
+        // 官方当前模型为 deepseek-flash / deepseek-v4-pro，deepseek-chat 已不在别名列表中
+        defaultModel: 'deepseek-flash',
         API_STORE: 'uc_ai_api_config',
         timeoutMs: 60000,
         maxQuestionChars: 2500,
@@ -42,6 +43,8 @@
         KEY_STORE: 'uc_ai_api_key',
         MODEL_STORE: 'uc_ai_model',
         POS_STORE: 'uc_ai_panel_pos_rb',
+        // 各题型允许的最大输出长度：只要答案，避免模型自由发挥把延迟拉长
+        answerTokens: { single: 16, multiple: 16, judge: 8, blank: 160, match: 96, rewrite: 600, translate: 900 },
     };
 
     const IS_TOP = (() => {
@@ -550,7 +553,8 @@
     function buildMessages(q) {
         const sys =
             '你是一位经验丰富的大学英语教师，也是严格的阅卷人。' +
-            '你只输出可以直接填写或勾选的答案，绝不输出题目复述、解析或客套话。' +
+            '你只输出可以直接填写或勾选的答案，绝不输出题目复述、解析、思考过程或客套话。' +
+            '不要写“首先/根据/因此”这类铺垫，答案本身就是唯一输出。' +
             '如果题目信息不足以作答，只输出四个字：信息不足。';
 
         const rules = {
@@ -608,16 +612,24 @@
         if (typeof GM_getValue === 'function') {
             const saved = GM_getValue(CFG.API_STORE, null);
             if (saved && typeof saved.base === 'string') {
-                return { base: saved.base, key: String(saved.key || ''), model: String(saved.model || ''), provider: saved.provider, saved: true };
+                return {
+                    base: saved.base,
+                    key: String(saved.key || ''),
+                    model: String(saved.model || ''),
+                    provider: saved.provider,
+                    noThink: saved.noThink !== false,
+                    saved: true,
+                };
             }
             return {
                 base: CFG.defaultBase,
                 key: String(GM_getValue(CFG.KEY_STORE, '') || '').trim(),
                 model: String(GM_getValue(CFG.MODEL_STORE, CFG.defaultModel) || CFG.defaultModel).trim(),
+                noThink: true,
                 saved: false,
             };
         }
-        return { base: CFG.defaultBase, key: '', model: CFG.defaultModel, saved: false };
+        return { base: CFG.defaultBase, key: '', model: CFG.defaultModel, noThink: true, saved: false };
     }
 
     function apiError(message, code) {
@@ -683,12 +695,73 @@
         return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
     }
 
-    async function requestAnswer(config, payload) {
-        const json = await requestJson(config, '/chat/completions', payload);
+    // 关闭“思考/推理”模式的各家参数写法；命中不了就按 DeepSeek 兼容写法兜底
+    function thinkingOffFields(base, model) {
+        const b = String(base || '').toLowerCase();
+        const m = String(model || '').toLowerCase();
+        if (/deepseek\.com/.test(b)) return { thinking: { type: 'disabled' }, reasoning_effort: 'none' };
+        if (/openrouter\.ai/.test(b)) return { reasoning: { enabled: false, effort: 'none' } };
+        if (/dashscope|aliyuncs|siliconflow/.test(b)) return { enable_thinking: false };
+        if (/bigmodel\.cn|z\.ai|volces\.com|volcengine|moonshot/.test(b)) return { thinking: { type: 'disabled' } };
+        if (/localhost|127\.0\.0\.1|0\.0\.0\.0/.test(b)) return { chat_template_kwargs: { enable_thinking: false } };
+        if (/openai\.com/.test(b) || /^(gpt-5|o[1-9])/.test(m)) return { reasoning_effort: 'minimal' };
+        if (/^(glm|doubao|kimi)/.test(m)) return { thinking: { type: 'disabled' } };
+        if (/^(qwen|qwq)/.test(m)) return { enable_thinking: false };
+        return { thinking: { type: 'disabled' }, reasoning_effort: 'none' };
+    }
+
+    const PAYLOAD_BASE_KEYS = ['model', 'messages', 'stream'];
+
+    function slimPayload(payload) {
+        const out = {};
+        PAYLOAD_BASE_KEYS.forEach((k) => { if (payload[k] !== undefined) out[k] = payload[k]; });
+        return out;
+    }
+
+    function answerTokenLimit(q) {
+        return CFG.answerTokens[(q && q.type) || ''] || 256;
+    }
+
+    function buildPayload(q, config) {
+        const limit = answerTokenLimit(q);
+        const thinking = config.noThink !== false;
+        const payload = {
+            model: config.model,
+            messages: buildMessages(q),
+            stream: false,
+            temperature: 0,
+            // 关闭思考时可以严格限长；开启思考时留足推理空间，避免答案被截断
+            max_tokens: thinking ? limit : Math.max(limit, 2048),
+        };
+        // 默认为答题场景关闭思考：不产生 reasoning tokens，首字即答案
+        if (thinking) Object.assign(payload, thinkingOffFields(config.base, config.model));
+        return payload;
+    }
+
+    let lastLatencyMeta = null;
+
+    async function requestAnswer(config, payload, slimmed = false) {
+        let json;
+        try {
+            json = await requestJson(config, '/chat/completions', payload);
+        } catch (e) {
+            // 服务商不认这些扩展参数时，去掉扩展字段按纯 Chat Completions 再试一次
+            const hasExtras = Object.keys(payload).some((k) => PAYLOAD_BASE_KEYS.indexOf(k) < 0);
+            if (!slimmed && hasExtras && (e.code === 400 || e.code === 422)) {
+                return requestAnswer(config, slimPayload(payload), true);
+            }
+            throw e;
+        }
         const msg = json?.choices?.[0]?.message;
-        if (!msg || typeof msg.content !== 'string') {
+        if (!msg || typeof msg.content !== 'string' || !msg.content.trim()) {
             throw apiError('接口未返回文本答案，请检查所选模型是否支持 Chat Completions', 'parse');
         }
+        const usage = json?.usage || {};
+        lastLatencyMeta = {
+            reasoning: Number(usage.completion_tokens_details?.reasoning_tokens || 0),
+            completion: Number(usage.completion_tokens || 0),
+            slimmed,
+        };
         return cleanAnswer(msg.content);
     }
 
@@ -703,13 +776,17 @@
     }
 
     async function getAnswer(q, config, manual = false) {
-        if (!cacheConfig || cacheConfig.base !== config.base || cacheConfig.key !== config.key || cacheConfig.model !== config.model) {
+        if (!cacheConfig || cacheConfig.base !== config.base || cacheConfig.key !== config.key ||
+            cacheConfig.model !== config.model || cacheConfig.noThink !== config.noThink) {
             cache.clear();
             cacheConfig = config;
         }
-        const payload = { model: config.model, messages: buildMessages(q), stream: false };
+        const payload = buildPayload(q, config);
         const cacheKey = JSON.stringify(payload.messages);
-        if (!manual && cache.has(cacheKey)) return cache.get(cacheKey);
+        if (!manual && cache.has(cacheKey)) {
+            lastLatencyMeta = { cached: true, reasoning: 0, completion: 0, slimmed: false };
+            return cache.get(cacheKey);
+        }
 
         const answer = await (manual ? askWithRetry(config, payload) : requestAnswer(config, payload));
         if (answer) cache.set(cacheKey, answer);
@@ -1118,7 +1195,7 @@
             <div class="hd" id="hd">
                 <div class="heading">
                     <h2 class="t" id="panel-title" tabindex="-1">U校园 AI 答题助手</h2>
-                    <div class="version">v2.4.3</div>
+                    <div class="version">v2.5.0</div>
                 </div>
                 <button class="x" id="btn-min" title="收起" aria-label="收起为悬浮球" type="button">−</button>
             </div>
@@ -1170,6 +1247,10 @@
                     <label for="model">模型 ID</label>
                     <input type="text" id="model" placeholder="从列表选取，或手动填写" autocomplete="off" spellcheck="false">
                 </div>
+                <div class="field">
+                    <label class="chk"><input type="checkbox" id="no-think" checked>关闭思考模式（更快，推荐）</label>
+                    <div class="tip">不生成推理过程，模型直接给答案；服务商不支持该参数时脚本会自动回退。</div>
+                </div>
                 <button class="primary" id="btn-save" type="submit">保存设置</button>
                 <div class="st" id="settings-status" role="status"></div>
             </form>
@@ -1216,6 +1297,7 @@
         model: byId(shadow, 'model'),
         btnModels: byId(shadow, 'btn-models'),
         modelStatus: byId(shadow, 'model-status'),
+        noThink: byId(shadow, 'no-think'),
         settingsStatus: byId(shadow, 'settings-status'),
         ans: byId(shadow, 'ans'),
         st: byId(shadow, 'st'),
@@ -1492,6 +1574,7 @@
             ui.base.value = official ? '' : config.base;
             syncProviderFields();
         }
+        ui.noThink.checked = config.noThink !== false;
         autoRunEpoch++;
         ui.bd.hidden = true;
         ui.settings.hidden = false;
@@ -1555,7 +1638,7 @@
             ui.base.focus();
             return;
         }
-        const config = { base, key: keyForBase(base), model: ui.model.value.trim(), provider: ui.provider.value };
+        const config = { base, key: keyForBase(base), model: ui.model.value.trim(), provider: ui.provider.value, noThink: ui.noThink.checked !== false };
         if (isDeepSeekBase(base) && !config.key && !ui.clearKey.checked) {
             fieldStatus(ui.settingsStatus, '请填写 DeepSeek API Key。', 'warn');
             ui.key.focus();
@@ -1697,11 +1780,34 @@
             autoAttempts.add(questionKey);
             requestedKey = questionKey;
             showPreview(q);
+            const t0 = performance.now();
             setStatus('正在请求 ' + config.model + '…');
             setAnswer('等待模型返回答案…', true);
+            const ticker = setInterval(() => {
+                if (epoch !== autoRunEpoch || location.href !== requestUrl) return;
+                setStatus('正在请求 ' + config.model + '… ' + ((performance.now() - t0) / 1000).toFixed(1) + 's');
+            }, 400);
 
-            const answer = await getAnswer(q, config, !automatic);
+            let answer;
+            try {
+                answer = await getAnswer(q, config, !automatic);
+            } finally {
+                clearInterval(ticker);
+            }
             if (!currentConfig()) return;
+            const cost = ((performance.now() - t0) / 1000).toFixed(1) + 's';
+            if (!answer || /^信息不足[。.]?$/.test(answer)) {
+                setAnswer(answer ? '题目信息不足，请核对题目原文。' : '模型未返回答案。', true);
+                setStatus('核对题目后，可点击「重新搜题」。（' + cost + '）', 'warn');
+                return;
+            }
+
+            // 先展示答案，再补一次取题校验，避免多等一轮 DOM 扫描
+            setAnswer(answer, false);
+            const tag = !lastLatencyMeta ? '' : lastLatencyMeta.cached
+                ? '·缓存'
+                : (lastLatencyMeta.reasoning > 0 ? '·含思考 ' + lastLatencyMeta.reasoning + ' tokens' : '·无思考');
+            setStatus('已返回（' + cost + '）' + tag, 'ok');
             const fresh = await extractQuestion(automatic);
             if (!currentConfig()) return;
             if (!sameQuestion(q, fresh)) {
@@ -1709,13 +1815,6 @@
                 setStatus('等待识别当前题目…');
                 return;
             }
-            if (!answer || /^信息不足[。.]?$/.test(answer)) {
-                setAnswer(answer ? '题目信息不足，请核对题目原文。' : '模型未返回答案。', true);
-                setStatus('核对题目后，可点击「重新搜题」。', 'warn');
-                return;
-            }
-
-            setAnswer(answer, false);
             lastQ = fresh;
             lastA = answer;
             lastAnswerUrl = requestUrl;
